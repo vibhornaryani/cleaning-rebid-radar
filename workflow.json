@@ -1,0 +1,215 @@
+{
+  "name": "Cleaning | Rebid Radar (USAspending)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "weeksInterval": 1,
+              "triggerAtDay": [
+                1
+              ],
+              "triggerAtHour": 7,
+              "triggerAtMinute": 0
+            }
+          ]
+        }
+      },
+      "id": "1a8fa917-abaf-4530-ac70-0baef4da5a08",
+      "name": "Every Monday 7am",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.4,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "3b1fa233-2ddd-4372-9afc-db2c7c448680",
+      "name": "Run Now",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "includeOtherFields": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "04e73cf1-cee9-48cd-9d45-a13f600354aa",
+              "name": "state",
+              "value": "FL",
+              "type": "string"
+            },
+            {
+              "id": "6dec78ac-1576-48fe-b558-0cb8f2b1b049",
+              "name": "window_min_days",
+              "value": 90,
+              "type": "number"
+            },
+            {
+              "id": "7445b35f-9cf4-46f4-90e2-69dd2ec1277e",
+              "name": "window_max_days",
+              "value": 365,
+              "type": "number"
+            },
+            {
+              "id": "8735b4a9-6768-4539-a63f-b42c8e74b7b5",
+              "name": "min_contract_value",
+              "value": 10000,
+              "type": "number"
+            },
+            {
+              "id": "a5756ca3-ea42-475f-824d-f51802244fe4",
+              "name": "send_to",
+              "value": "owner@yourcleaningcompany.com",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "id": "525c6fb2-b404-4da9-a51e-bdb8d0b39e51",
+      "name": "Settings",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        240,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Pull federal janitorial contracts (NAICS 561720) in one state whose end date falls in the rebid window.\nconst s = $('Settings').first().json;\nconst state = String(s.state || '').toUpperCase().trim();\nconst minDays = Number(s.window_min_days) || 90;\nconst maxDays = Number(s.window_max_days) || 365;\nconst minValue = Number(s.min_contract_value) || 0;\nconst day = 86400000;\nconst today = new Date();\nconst iso = (d) => d.toISOString().slice(0, 10);\nconst lo = iso(new Date(today.getTime() + minDays * day));\nconst hi = iso(new Date(today.getTime() + maxDays * day));\nconst body = {\n  filters: {\n    naics_codes: ['561720'],\n    award_type_codes: ['A', 'B', 'C', 'D'],\n    time_period: [{ start_date: iso(new Date(today.getTime() - 730 * day)), end_date: iso(today) }],\n    place_of_performance_locations: [{ country: 'USA', state }],\n  },\n  fields: ['Award ID', 'Recipient Name', 'Awarding Agency', 'Awarding Sub Agency', 'Award Amount',\n           'Start Date', 'End Date', 'Place of Performance City Name', 'Description'],\n  limit: 100, page: 1, sort: 'End Date', order: 'desc',\n};\nconst seen = new Set();\nconst rows = [];\nfor (let page = 1; page <= 20; page++) {\n  body.page = page;\n  const r = await this.helpers.httpRequest({\n    method: 'POST', url: 'https://api.usaspending.gov/api/v2/search/spending_by_award/',\n    body, json: true, timeout: 90000,\n  });\n  const res = r.results || [];\n  let pastWindow = false;\n  for (const x of res) {\n    const end = x['End Date'] || '';\n    if (end > hi) continue;              // ends after the window (or junk far-future dates)\n    if (end < lo) { pastWindow = true; break; } // sorted desc: everything after this ends too soon\n    const value = Number(x['Award Amount']) || 0;\n    if (value < minValue) continue;\n    const id = x['Award ID'] || x.generated_internal_id;\n    if (seen.has(id)) continue;\n    seen.add(id);\n    rows.push({\n      end_date: end,\n      days_left: Math.round((new Date(end) - today) / day),\n      incumbent: x['Recipient Name'] || '',\n      agency: x['Awarding Sub Agency'] || x['Awarding Agency'] || '',\n      city: x['Place of Performance City Name'] || '',\n      value: Math.round(value),\n      description: String(x['Description'] || '').slice(0, 160),\n      award_id: x['Award ID'] || '',\n      link: x.generated_internal_id ? 'https://www.usaspending.gov/award/' + x.generated_internal_id : '',\n    });\n  }\n  if (pastWindow || !(r.page_metadata && r.page_metadata.hasNext)) break;\n}\nrows.sort((a, b) => a.end_date.localeCompare(b.end_date));\nreturn rows.map((json) => ({ json }));\n"
+      },
+      "id": "906c9e72-60df-40cf-b457-b73d23082e0f",
+      "name": "Pull Expiring Contracts",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Turn the contract list into one HTML email for the owner.\nconst s = $('Settings').first().json;\nconst rows = $input.all().map((i) => i.json);\nconst money = (n) => '$' + Number(n).toLocaleString('en-US');\nconst esc = (t) => String(t || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst total = rows.reduce((a, r) => a + r.value, 0);\nconst cells = rows.map((r) =>\n  '<tr><td>' + r.end_date + '<br><small>' + r.days_left + ' days</small></td>' +\n  '<td>' + esc(r.agency) + (r.city ? '<br><small>' + esc(r.city) + '</small>' : '') + '</td>' +\n  '<td>' + esc(r.incumbent) + '</td>' +\n  '<td style=\"text-align:right\">' + money(r.value) + '</td>' +\n  '<td>' + (r.link ? '<a href=\"' + r.link + '\">award</a>' : '') + '</td></tr>').join('');\nconst html =\n  '<p>' + rows.length + ' federal cleaning contracts in ' + esc(s.state) + ' end in the next ' +\n  s.window_min_days + ' to ' + s.window_max_days + ' days (' + money(total) + ' in current awards). ' +\n  'Each one will be rebid. The earliest are at the top.</p>' +\n  '<table border=\"1\" cellpadding=\"6\" cellspacing=\"0\" style=\"border-collapse:collapse;font-family:Arial;font-size:13px\">' +\n  '<tr style=\"background:#f3f4f6\"><th>Ends</th><th>Agency</th><th>Current cleaner</th><th>Award</th><th>Link</th></tr>' +\n  cells + '</table>' +\n  '<p style=\"font-size:12px;color:#6b7280\">Source: USAspending.gov, NAICS 561720 (janitorial services). ' +\n  'Next step for each row: find the contracting office on SAM.gov and ask to be added to the bidders list.</p>';\nreturn [{ json: {\n  subject: 'Rebid radar: ' + rows.length + ' cleaning contracts ending in ' + s.state,\n  html,\n  count: rows.length,\n} }];\n"
+      },
+      "id": "66326ab8-5917-4465-9b3e-b6bc63224538",
+      "name": "Build Email Digest",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "send",
+        "sendTo": "={{ $('Settings').first().json.send_to }}",
+        "subject": "={{ $json.subject }}",
+        "emailType": "html",
+        "message": "={{ $json.html }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "0e9dddc3-cfe4-4d84-a125-7de1c5b217df",
+      "name": "Email the Owner",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.2,
+      "position": [
+        960,
+        100
+      ]
+    },
+    {
+      "parameters": {
+        "content": "## Cleaning Rebid Radar\nEvery Monday: pulls federal janitorial contracts (NAICS 561720) in one state from **USAspending.gov** whose end date is 90 to 365 days away, and emails the owner one table: agency, current cleaner, award value, end date.\n\n**Set up:** change the 5 values in **Settings** (state, window, minimum value, who gets the email) and connect Gmail. No API key needed.\n\nWhy it sells: every row is a contract that will be rebid, with the incumbent named, months before the RFP goes public.",
+        "color": 4,
+        "width": 520,
+        "height": 300
+      },
+      "id": "38d05dc9-3bc2-46b5-a029-7c81cff22f0d",
+      "name": "Read me",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        200,
+        -360
+      ]
+    }
+  ],
+  "connections": {
+    "Every Monday 7am": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run Now": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Settings": {
+      "main": [
+        [
+          {
+            "node": "Pull Expiring Contracts",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pull Expiring Contracts": {
+      "main": [
+        [
+          {
+            "node": "Build Email Digest",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Email Digest": {
+      "main": [
+        [
+          {
+            "node": "Email the Owner",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}
